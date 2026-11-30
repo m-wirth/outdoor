@@ -8,7 +8,8 @@
     "build": "ng build --base-href /outdoor/",
     "test": "ng test --watch=false",
     "password": "node scripts/set-password.mjs",
-    "deploy": "pnpm build"
+    "deploy": "pnpm build",
+    "build:staging": "ng build --base-href /"
   },
   "dependencies": {
     "@angular/common": "21.2.17",

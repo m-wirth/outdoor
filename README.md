@@ -47,3 +47,9 @@ pnpm build
 ```
 
 Der Produktionsbuild verwendet den GitHub-Pages-Basispfad `/outdoor/`.
+
+## Staging
+
+GitHub Actions baut und testet Trailbox für `https://trailbox.wirthaus.ch/`.
+Das [Staging-Runbook](docs/staging-deployment.md) beschreibt Server-Setup, Zugriffe,
+HTTPS-Prüfung, Rollback und die OWASP-Risiken der Pipeline.

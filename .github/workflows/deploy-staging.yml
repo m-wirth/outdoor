@@ -1,0 +1,113 @@
+name: Deploy Staging
+
+on:
+  pull_request:
+    branches: [staging]
+  push:
+    branches: [staging]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: trailbox-staging-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.package.outputs.release }}
+      index_sha256: ${{ steps.package.outputs.index_sha256 }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@a15d269cd4658e1107c09f1fabf4cbd7bd1f308a # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build:staging
+      - name: Paket erstellen
+        if: github.event_name != 'pull_request'
+        id: package
+        shell: bash
+        run: |
+          release="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          site=dist/outdoor/browser
+          printf '%s\n' "$release" > "$site/trailbox-release.txt"
+          index_sha256=$(sha256sum "$site/index.html")
+          printf 'release=%s\nindex_sha256=%s\n' "$release" "${index_sha256%% *}" >> "$GITHUB_OUTPUT"
+          tar -czf staging-site.tar.gz -C "$site" .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: staging-site
+          path: staging-site.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  deploy:
+    if: github.ref == 'refs/heads/staging' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: staging
+      url: https://trailbox.wirthaus.ch/
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: staging-site
+      - name: Release über SSH übertragen
+        shell: bash
+        env:
+          SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
+          SSH_PORT: ${{ vars.STAGING_SSH_PORT }}
+          SSH_USER: ${{ vars.STAGING_SSH_USER }}
+          SSH_KNOWN_HOSTS: ${{ vars.STAGING_SSH_KNOWN_HOSTS }}
+          SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+        run: |
+          : "${SSH_HOST:?STAGING_SSH_HOST fehlt}"
+          : "${SSH_USER:?STAGING_SSH_USER fehlt}"
+          : "${SSH_KNOWN_HOSTS:?STAGING_SSH_KNOWN_HOSTS fehlt}"
+          : "${SSH_PRIVATE_KEY:?STAGING_SSH_PRIVATE_KEY fehlt}"
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          unset SSH_PRIVATE_KEY
+          ssh -F /dev/null -T -i "$ssh_dir/key" -l "$SSH_USER" -p "${SSH_PORT:-22}" \
+            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o ConnectTimeout=15 -- "$SSH_HOST" < staging-site.tar.gz
+      - name: Veröffentlichte Version über HTTPS prüfen
+        shell: bash
+        env:
+          EXPECTED_RELEASE: ${{ needs.build.outputs.release }}
+          EXPECTED_INDEX_SHA256: ${{ needs.build.outputs.index_sha256 }}
+        run: |
+          base_url=https://trailbox.wirthaus.ch
+          probe_dir=$(mktemp -d)
+          trap 'rm -rf -- "$probe_dir"' EXIT
+          for attempt in {1..6}; do
+            if curl --fail --silent --show-error --max-time 15 -H 'Cache-Control: no-cache' \
+                "$base_url/trailbox-release.txt?release=$EXPECTED_RELEASE&probe=$attempt" -o "$probe_dir/release" &&
+              cmp -s "$probe_dir/release" <(printf '%s\n' "$EXPECTED_RELEASE") &&
+              curl --fail --silent --show-error --max-time 15 -H 'Cache-Control: no-cache' \
+                "$base_url/?release=$EXPECTED_RELEASE&probe=$attempt" -o "$probe_dir/index.html" &&
+              printf '%s  %s\n' "$EXPECTED_INDEX_SHA256" "$probe_dir/index.html" | sha256sum -c --status; then
+              exit 0
+            fi
+            sleep 3
+          done
+          echo '::error::Staging liefert die erwartete Version oder Startseite nicht aus.'
+          exit 1
